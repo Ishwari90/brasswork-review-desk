@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brasswork-review-desk"
+version = "0.1.0"
+description = "Brasswork Makerspace application triage pipeline and review desk"
+requires-python = ">=3.11"
+dependencies = [
+    "tzdata>=2024.1; sys_platform == 'win32'",
+]
+
+[project.scripts]
+brasswork = "brasswork.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
