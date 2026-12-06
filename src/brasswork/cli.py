@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from brasswork.drafter import draft_offline
+from brasswork.llm_drafter import draft_with_llm, load_llm_config
 from brasswork.loader import load_applications
 from brasswork.models import RuleCheckResult
 from brasswork.rules import evaluate_application_rules, load_areas_config
@@ -16,10 +17,7 @@ from brasswork.rules import evaluate_application_rules, load_areas_config
 
 def run_pipeline(input_dir: Path, output_dir: Path, offline: bool) -> None:
     """Execute validation, deduplication, rule checks, and drafting."""
-    if not offline:
-        raise NotImplementedError(
-            "Online LLM drafting is not enabled yet; run with --offline for Phase 1."
-        )
+    llm_config = None if offline else load_llm_config()
 
     applications_path = input_dir / "applications.jsonl"
     areas_path = input_dir / "areas.json"
@@ -33,7 +31,11 @@ def run_pipeline(input_dir: Path, output_dir: Path, offline: bool) -> None:
     for app in load_result.current:
         checks = evaluate_application_rules(app, areas_config)
         all_rule_checks.extend(checks)
-        drafts.append(draft_offline(app, checks))
+        if offline:
+            drafts.append(draft_offline(app, checks))
+        else:
+            assert llm_config is not None
+            drafts.append(draft_with_llm(app, checks, areas_config, llm_config))
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -90,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         run_pipeline(args.input, args.output, offline=args.offline)
-    except NotImplementedError as exc:
+    except (ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     return 0
