@@ -1,0 +1,6 @@
+application_id,decision,reason,reviewer,decided_at
+APP-20335,ask_more_info,,staff,2026-12-06T17:20:54+00:00
+APP-52884,book_induction,,staff,2026-12-07T16:48:35+00:00
+APP-60087,ask_more_info,share experience in a proper format,staff,2026-12-10T20:25:29+00:00
+APP-65921,decline,induction required,staff,2026-12-06T17:22:32+00:00
+APP-66903,ask_more_info,,staff,2026-12-07T19:48:30+00:00

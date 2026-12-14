@@ -9,7 +9,11 @@ import sys
 from pathlib import Path
 
 from brasswork.drafter import draft_offline
-from brasswork.llm_drafter import draft_with_llm, load_llm_config
+from brasswork.llm_drafter import (
+    build_hosted_failure_draft,
+    draft_with_llm,
+    load_llm_config,
+)
 from brasswork.loader import load_applications
 from brasswork.models import RuleCheckResult
 from brasswork.rules import evaluate_application_rules, load_areas_config
@@ -35,7 +39,13 @@ def run_pipeline(input_dir: Path, output_dir: Path, offline: bool) -> None:
             drafts.append(draft_offline(app, checks))
         else:
             assert llm_config is not None
-            drafts.append(draft_with_llm(app, checks, areas_config, llm_config))
+            try:
+                drafts.append(draft_with_llm(app, checks, areas_config, llm_config))
+            except RuntimeError as exc:
+                # A valid application must not disappear because one hosted
+                # model response failed. Keep it reviewable and continue.
+                print(f"Warning: {exc}; continuing with a human-review fallback.", file=sys.stderr)
+                drafts.append(build_hosted_failure_draft(app, llm_config, exc))
 
     output_dir.mkdir(parents=True, exist_ok=True)
 

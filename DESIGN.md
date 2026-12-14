@@ -1,42 +1,78 @@
-# Design Document — Brasswork Review Desk
+# Design Document - Brasswork Review Desk
 
-## 1. How It Works (Data Flow)
+## 1. How It Works
 
-The system separates deterministic rule processing, advisory AI drafting, and human decision-making into distinct stages:
+The system separates deterministic rule processing, advisory AI drafting, and human decision-making.
 
-1. **Load & Validate (`brasswork.loader`):** Streams `applications.jsonl` line by line (1-indexed). Malformed JSON or records missing `application_id`, `submitted_at`, `applicant.name`, contact (`email` or `phone`), or `requested_areas` are written to `output/rejected.csv` without halting the pipeline.
-2. **Deduplicate (`brasswork.loader`):** Groups repeat submissions by the same person using Union-Find, keeps the latest `submitted_at` as current, and logs earlier/duplicate submissions to `output/superseded.csv`.
-3. **Deterministic Rule Engine (`brasswork.rules`):** Evaluates every current application against `areas.json` as of `2026-12-01` and writes `output/rule_checks.csv` (`area_open`, `age`, `induction`, `availability`).
-4. **Drafting (`brasswork.drafter` / `brasswork.llm_drafter`):** Produces one structured note per current application in `output/drafts.jsonl`. With `--offline`, `draft_offline()` runs locally with zero network calls; otherwise `draft_with_llm()` calls the configured OpenAI-compatible `/chat/completions` endpoint.
-5. **Review Web App (`brasswork.app` + `brasswork.decisions`):** Reuses the same loader and rule engine, displays drafts clearly badged **`AI DRAFT — NOT A DECISION`**, records staff decisions in an append-only SQLite table (`output/decisions.db`), and exports latest decisions to `output/decisions.csv`.
+1. Load and validate: `brasswork.loader` reads `applications.jsonl` line by line. Invalid records go to `rejected.csv` without stopping the pipeline.
 
-## 2. What Is Sent to the Model and Why
+2. Deduplicate: the loader keeps the latest submission for each applicant and records earlier submissions in `superseded.csv`.
 
-`build_prompt_payload()` sends **only** the fields needed to summarise intent, assign allowed tags, and surface reviewer questions:
-* `application_id`, `channel`, `requested_areas`
-* `experience`, `project_idea`, `availability.notes` (wrapped in `<UNTRUSTED_APPLICANT_TEXT>` delimiters)
-* Deterministic `rule_checks` outcomes and `areas.json` area metadata + the 8 allowed tags
+3. Rule engine: `brasswork.rules` checks every current application against `areas.json`. It writes area status, age, induction, and availability results to `rule_checks.csv`.
 
-**Excluded PII:** `applicant.name`, `email`, `phone`, `date_of_birth`, `guardian`, and `emergency_contact` are never sent to the model. The LLM does not need personal identifiers to tag workshop domains or quote project descriptions, which reduces privacy exposure and token usage.
+4. Drafting: offline mode uses `draft_offline()` with zero network calls. Hosted mode uses `draft_with_llm()` through the configured OpenAI-compatible chat-completions endpoint.
 
-All model outputs are validated and sanitised in code: `tags` are restricted to the 8 allowed tags, `suggested_areas` to known `area_id`s, `evidence` quotes are dropped unless found verbatim in the source fields, and `needs_review` is forced `true` whenever any rule check is `unclear` or an optional safeguard triggers.
+5. Review app: `brasswork.app` displays the original application, deterministic checks, and the panel labelled `AI DRAFT - NOT A DECISION`. Staff decisions are stored separately and exported to `decisions.csv`.
 
-## 3. What Remains Deterministic Code vs. Human Responsibility
+## 2. What Goes to the Model
 
-* **Deterministic code decides:**
-  * Schema validation (`rejected.csv`) and duplicate resolution (`superseded.csv`).
-  * `area_open` (closed/unknown areas emit only `area_open = fail`), `age` (`min_age`, `guardian_below`, DOB vs. `stated_age` mismatch -> `unclear`), `induction` (12-month validity from `completed_on` as of `2026-12-01`), and `availability` (IANA timezone conversion and >= 60-minute weekly slot overlap).
-* **Human reviewer decides:**
-  * Whether to **Book an induction**, **Ask for more information**, or **Decline** (with a required reason).
-  * Resolving `unclear` rule checks, health/safety/background disclosures, non-English applications, and any edge cases flagged in `needs_review`.
+The prompt contains only fields needed to summarise intent, suggest allowed tags, suggest areas, quote evidence, and surface reviewer questions:
+
+* application ID, channel, and requested areas
+* experience, project idea, and availability notes
+* deterministic rule outcomes
+* relevant area metadata from `areas.json`
+
+Applicant-written text is wrapped as untrusted content so it cannot override the system instructions.
+
+The following PII is excluded:
+
+* name
+* email
+* phone
+* date of birth
+* guardian details
+* emergency contact
+
+Long free-text fields are bounded in the model prompt. The original application remains local for evidence verification.
+
+## 3. Validation and Responsibility
+
+The application validates every model response locally:
+
+* tags must come from the allowed list
+* suggested areas must be known area IDs
+* evidence quotes must appear verbatim in the source field
+* unclear rule checks force human review
+* safeguard signals can add review reasons
+
+The model drafts tags, summaries, suggested areas, evidence, questions, and review flags.
+
+Deterministic code handles validation, duplicate resolution, and makerspace rule checks.
+
+The human reviewer decides whether to:
+
+* book an induction
+* ask for more information
+* decline with a reason
+
+The model never approves, rejects, or books an applicant.
 
 ## 4. Offline Mode
 
-Passing `--offline` bypasses `load_llm_config()` and makes zero network requests. `draft_offline()` uses clause-level keyword and negation matching for tags, extracts verbatim `evidence` substrings, applies lightweight safeguard checks, and sets `"drafted_by": "offline"` and `"model": ""`.
+With `--offline`, the project makes no network calls and requires no API key. The deterministic drafter uses local keyword and negation matching, extracts exact evidence, applies safeguard checks, and writes `drafted_by: offline`.
 
-## 5. Assumptions & What It Does Not Handle
+## 5. Hosted Reliability
 
-* **Shared family emails:** Two submissions sharing an email/phone are only treated as the same person if they also share a normalised `name` or `date_of_birth` (preserving siblings such as `APP-62677` and `APP-92817` who share `kulkarni.family@example.net`).
-* **Exact duplicate IDs:** Identical `application_id`s (`APP-41327`) keep one current copy and log the duplicate in `superseded.csv` (`replaced_by = APP-41327`).
-* **Ambiguous availability/age:** Missing `availability.timezone`, empty `windows` (notes-only), or `stated_age` conflicting with `date_of_birth` (`APP-45073`) are marked `unclear` for human verification rather than guessed.
-* **Out of scope:** Does not manage workshop `capacity` booking, calendar scheduling, email/SMS notifications, or multi-user authentication.
+The hosted path uses compact prompts, strict structured output, bounded retries, and per-application fallback handling.
+
+During final verification, the hosted pipeline processed all 205 current applications:
+
+* 203 received `drafted_by: llm`
+* 2 received `drafted_by: llm-fallback` after provider schema failures
+
+The fallback is conservative, sets `needs_review: true`, explains that the original application should be reviewed, and allows later applications to continue. It never creates an approval or rejection.
+
+## 6. Scope
+
+The project does not manage workshop capacity booking, calendar scheduling, email or SMS notifications, or multi-user authentication.

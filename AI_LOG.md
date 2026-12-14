@@ -2,26 +2,78 @@
 
 ## AI Tools Used
 
-* **Antigravity (AI coding assistant):** Used to plan the architecture, scaffold modules (`loader.py`, `rules.py`, `drafter.py`, `llm_drafter.py`, `eval.py`, `decisions.py`, `app.py`), write unit/integration tests, and draft documentation. All generated code and outputs were reviewed and verified by running tests and inspecting generated files.
+Antigravity, an AI coding assistant, and Codex was used to plan the architecture, scaffold the pipeline and review app, write tests, and draft documentation. Generated code and outputs were reviewed through source inspection, tests, manual app checks, and real hosted-model runs.
 
 ## Places Where AI Output Was Wrong or Changed
 
-1. **Non-greedy regex for fenced JSON parsing (`src/brasswork/llm_drafter.py`)**
-   * **What happened:** The initial `_extract_json_object()` implementation used `re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)` to strip markdown fences. A non-greedy `{.*?}` pattern can stop early or fail when nested objects (`suggested_areas`, `evidence`) appear inside the response.
-   * **How it was noticed:** Caught during code review of the Phase 2 response parser before Phase 3.
-   * **Fix:** Replaced the regex with explicit fence-line stripping (`splitlines()` checking leading/trailing ```` ``` ````) followed by `json.loads()` on the complete remaining string, and added a regression test in `tests/test_llm_drafter.py`.
+### 1. Duplicate identity needed stronger evidence
 
-2. **FastAPI union return type annotation (`src/brasswork/app.py`)**
-   * **What happened:** `save_decision()` was annotated with `-> RedirectResponse | HTMLResponse`. FastAPI attempted to build a Pydantic response model from the union type and raised `FastAPIError: Invalid args for response field` when creating the app.
-   * **How it was noticed:** Caught immediately when running `python -m unittest discover -s tests -v` on `tests/test_app.py`.
-   * **Fix:** Changed the route decorator to `response_model=None` and the return annotation to `-> Response`.
+**Area:** `src/brasswork/loader.py`
 
-3. **Unclosed SQLite connections on Windows (`src/brasswork/decisions.py`)**
-   * **What happened:** Using `with sqlite3.connect(db_path) as conn:` commits/rolls back transactions but does not close the underlying connection. On Windows, open handles kept `decisions.db` locked during `TemporaryDirectory.cleanup()`, raising `PermissionError: [WinError 32]`.
-   * **How it was noticed:** Caught by running `tests/test_app.py`, where all four web app tests failed during `tearDown()`.
-   * **Fix:** Wrapped every `sqlite3.connect(db_path)` call in `contextlib.closing(...)` so connections are deterministically closed after each query.
+**What happened:** The initial duplicate-resolution approach risked treating a shared email or phone number as proof that two submissions belonged to the same person.
 
-4. **Python 3.11 f-string backslash syntax error (`src/brasswork/app.py`)**
-   * **What happened:** The detail page history table used escaped quotes inside an f-string expression (`f"<tbody>{hist_rows or '<tr><td colspan=\"4\">...'}</tbody>"`), which is invalid in Python 3.11 (`SyntaxError: f-string expression part cannot include a backslash`).
-   * **How it was noticed:** Caught during `unittest` module discovery when importing `brasswork.app`.
-   * **Fix:** Moved the fallback HTML row into a plain string variable `empty_hist_row`.
+**How it was noticed:** I inspected the supplied records and found two different applicants sharing a family email while having different names and dates of birth.
+
+**What I changed:** Duplicate matching now requires normalized contact information together with a matching normalized name or date of birth. Shared family contact details alone do not merge applicants.
+
+**Why it matters:** This prevents false superseding of legitimate applications and shows why data inspection must inform identity rules.
+
+### 2. The first hosted request format needed provider-specific refinement
+
+**Area:** `src/brasswork/llm_drafter.py`
+
+**What happened:** Mocked tests passed, but the real endpoint exposed provider-specific behavior: the raw HTTP signature was rejected, basic JSON mode sometimes failed validation, and the free tier returned token-rate-limit responses.
+
+**How it was noticed:** I ran the real hosted path, read the HTTP 403, 400, and 429 responses, and compared them with provider behavior instead of assuming mocked tests represented production conditions.
+
+**What I changed:** I added an explicit user-agent, bounded rate-limit retries, strict JSON Schema output, lower reasoning effort, and compact bounded prompt text while keeping the original application available for evidence verification.
+
+**Why it matters:** The integration handles real provider constraints without weakening the code, AI, and human responsibility boundary.
+
+### 3. Hosted tag predictions needed measurement rather than trust
+
+**Area:** `output/eval_hosted.md`
+
+**What happened:** The hosted model achieved high `needs_review` accuracy but produced only 53.3% exact tag-set accuracy on the labelled sample, with several over-tagged or misclassified cases.
+
+**How it was noticed:** The evaluation script compared hosted predictions with the 30 hand-labelled examples and listed each mismatch.
+
+**What I changed:** I kept the measured results visible, retained deterministic rule checks, and ensured the model remains advisory while staff make every final decision.
+
+**Why it matters:** This demonstrates evaluation-driven judgment and prevents an imperfect classifier from silently becoming an eligibility decision-maker.
+
+### 4. A single hosted failure could stop a valid application batch
+
+**Areas:** `src/brasswork/cli.py` and `src/brasswork/llm_drafter.py`
+
+**What happened:** A real hosted run stopped when one model response failed provider schema validation, even though the application itself was valid and later applications could still have been processed.
+
+**How it was noticed:** I traced the exception from the hosted drafter through the CLI loop and confirmed that it escaped before the remaining applications were handled.
+
+**What I changed:** Hosted failures now produce an explicit conservative fallback marked `needs_review: true`, and the CLI continues with the next application. The offline branch is unchanged.
+
+**Why it matters:** Provider unreliability is isolated from the screening workflow while preserving the rule that only a human can decide.
+
+### 5. The hosted model returned partial structured drafts
+
+**Applications observed:** `APP-59520` and `APP-71737`
+
+**What happened:** The provider returned useful draft content such as tags, a summary, and suggested areas, but omitted the required `needs_review` and `review_reasons` fields. The provider rejected the generated JSON against the requested schema.
+
+**How it was noticed:** I inspected the provider's `failed_generation` response during the full hosted run and compared it with the required `drafts.jsonl` schema in the problem statement.
+
+**What I changed:** The hosted path records a transparent fallback with `needs_review: true`, explains that the original application needs manual review, and continues processing the next application. The final run completed with 203 genuine hosted drafts and 2 explicit fallbacks out of 205 current applications.
+
+**Why it matters:** This preserves complete coverage of the valid application set while keeping uncertainty visible to staff. An incomplete model response is never presented as a trustworthy draft or as a decision.
+
+### 6. Hosted quality needed measurement rather than assumption
+
+**Area:** `output/eval_hosted.md`
+
+**What happened:** A hosted model can produce fluent summaries while still selecting tags differently from staff-labelled examples.
+
+**How it was noticed:** I ran the evaluation script on all 30 labelled samples and inspected the mismatch table instead of judging quality from a few attractive examples.
+
+**What I changed:** I kept the hosted metrics and individual mismatches in the repository, retained deterministic rule checks as the source of truth, and kept the model advisory in the review UI.
+
+**Why it matters:** The project demonstrates measured, human-supervised AI assistance rather than treating confident language as evidence of correctness.
